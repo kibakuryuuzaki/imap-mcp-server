@@ -31,7 +31,7 @@ It runs over **stdio** (local) or **Streamable HTTP** (self-hosted, always on), 
 ## Quick start
 
 ```bash
-git clone https://github.com/<you>/imap-mcp-server.git
+git clone https://github.com/kibakuryuuzaki/imap-mcp-server.git
 cd imap-mcp-server
 npm install
 npm run build
