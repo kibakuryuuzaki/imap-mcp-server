@@ -1,0 +1,26 @@
+{
+  "name": "imap-mcp-server",
+  "version": "1.0.0",
+  "description": "MCP server for any IMAP/SMTP mailbox, with CalDAV calendar tools and a small REST API",
+  "type": "module",
+  "main": "dist/mcp-server/http-server.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx watch src/mcp-server/http-server.ts",
+    "mcp:http": "tsx src/mcp-server/http-server.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "imapflow": "^1.0.171",
+    "mailparser": "^3.7.1",
+    "nodemailer": "^6.9.15",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@types/mailparser": "^3.4.5",
+    "@types/node": "^20.11.0",
+    "@types/nodemailer": "^6.4.16",
+    "tsx": "^4.7.0",
+    "typescript": "^5.3.0"
+  }
+}
