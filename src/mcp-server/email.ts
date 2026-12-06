@@ -5,6 +5,7 @@ import nodemailer from 'nodemailer';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
 
 function log(level: 'info' | 'warn' | 'error', message: string): void {
   const ts = new Date().toISOString();
@@ -58,6 +59,10 @@ export interface EmailFull extends EmailSummary {
   cc?: string;
   messageId?: string;
   inReplyTo?: string;
+  references?: string[];
+  fromList?: MessageAddressObject[];
+  toList?: MessageAddressObject[];
+  ccList?: MessageAddressObject[];
   textBody: string;
   htmlBody?: string;
   attachments: EmailAttachmentInfo[];
@@ -127,7 +132,7 @@ function buildQuotedReply(
   const quotedText = `${text}\n\n________________________________\n${headerText}\n\n${original.textBody || ''}`;
 
   let originalHtml = original.htmlBody
-    ? original.htmlBody.replace(/^[\s\S]*?<body[^>]*>/i, '').replace(/<\/body>[\s\S]*$/i, '')
+    ? sanitizeQuotedHtml(original.htmlBody.replace(/^[\s\S]*?<body[^>]*>/i, '').replace(/<\/body>[\s\S]*$/i, ''))
     : `<pre style="font-family:inherit;white-space:pre-wrap">${escHtml(original.textBody || '')}</pre>`;
   // inline (cid:) images of the original are dropped: without the attachment they render as broken icons
   originalHtml = originalHtml.replace(/<img[^>]+src=["']cid:[^"']*["'][^>]*>/gi, '');
@@ -146,13 +151,50 @@ function buildQuotedReply(
   return { text: quotedText, html: quotedHtml };
 }
 
+/**
+ * Removes active content from the original HTML before it is quoted in a reply:
+ * scripts, embedded frames/objects, forms, event-handler attributes and javascript: URLs.
+ * Layout (tables, styles, images) is kept so the quote still looks like the original.
+ */
+export function sanitizeQuotedHtml(html: string): string {
+  let out = html
+    // elements whose content is active: removed with their content
+    .replace(/<(script|iframe|object|applet|frameset)\b[\s\S]*?<\/\1\s*>/gi, "")
+    // leftover/unclosed tags of active or page-level elements; the text inside a <form> is kept
+    .replace(/<\/?(script|iframe|object|embed|applet|frameset|frame|form|base|meta|link)\b[^>]*>/gi, "")
+    // event handlers inside tags
+    .replace(/(<[^>]*?)\s+on[a-z]+\s*=\s*("[^"]*"|\x27[^\x27]*\x27|[^\s>]+)/gi, "$1")
+    // script URLs
+    .replace(/\b(href|src|action|formaction|xlink:href)\s*=\s*(["\x27]?)\s*(?:javascript|vbscript|data:text\/html)[^"\x27\s>]*\2/gi, "$1=\"#\"");
+  // one handler per tag is removed per pass; repeat until none is left
+  for (let prev = ''; prev !== out; ) { prev = out; out = out.replace(/(<[^>]*?)\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '$1'); }
+  return out;
+}
+
+/** The Message-IDs of a parsed References header, as a list. */
+function refList(refs: string | string[] | undefined): string[] | undefined {
+  if (!refs) return undefined;
+  const list = (Array.isArray(refs) ? refs : String(refs).split(/\s+/)).map((r) => r.trim()).filter(Boolean);
+  return list.length ? list : undefined;
+}
+
+/** RFC 5322 References for a reply: the parent's References (or In-Reply-To) + the parent's Message-ID. */
+function replyReferences(original: EmailFull): string | undefined {
+  const chain = original.references?.length ? [...original.references] : original.inReplyTo ? [original.inReplyTo] : [];
+  if (original.messageId && !chain.includes(original.messageId)) chain.push(original.messageId);
+  return chain.length ? chain.join(' ') : undefined;
+}
+
+/** Address list as a header value; names with special characters are quoted. */
 function formatAddresses(addrs?: MessageAddressObject[]): string {
   if (!addrs || addrs.length === 0) return '';
   return addrs
-    .map((a) => (a.name ? `${a.name} <${a.address}>` : a.address || ''))
-    .filter(Boolean)
+    .filter((a) => a.address)
+    .map((a) => (a.name ? `${/[,;<>@"()]/.test(a.name) ? `"${a.name.replace(/["\\]/g, '\\$&')}"` : a.name} <${a.address}>` : a.address || ''))
     .join(', ');
 }
+
+const sameAddress = (a: MessageAddressObject, self: string) => (a.address || '').trim().toLowerCase() === self;
 
 /**
  * Signature handling (all optional).
@@ -214,7 +256,7 @@ export function buildInviteIcs(inv: {
   const lines = [
     'BEGIN:VCALENDAR', 'PRODID:-//imap-mcp-server//Invite//EN', 'VERSION:2.0', 'CALSCALE:GREGORIAN', 'METHOD:REQUEST',
     'BEGIN:VEVENT',
-    `UID:${inv.uid || `invite-${Date.now()}`}@${organizer.split('@').pop()}`,
+    `UID:${inv.uid || randomUUID()}@${organizer.split('@').pop()}`,
     `DTSTAMP:${new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}`,
     `DTSTART:${utc(inv.start)}`, `DTEND:${utc(inv.end)}`,
     `SUMMARY:${esc(inv.summary)}`,
@@ -224,7 +266,23 @@ export function buildInviteIcs(inv: {
     ...inv.attendees.map((a) => `ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:${a}`),
     'STATUS:CONFIRMED', 'SEQUENCE:0', 'END:VEVENT', 'END:VCALENDAR',
   ];
-  return { filename: 'invite.ics', contentType: 'text/calendar; charset=UTF-8; method=REQUEST', content: Buffer.from(lines.join('\r\n'), 'utf-8') };
+  return { filename: 'invite.ics', contentType: 'text/calendar; charset=UTF-8; method=REQUEST', content: Buffer.from(lines.map(foldIcs).join('\r\n') + '\r\n', 'utf-8') };
+}
+
+/** RFC 5545 line folding: at most 75 octets per line, continuation lines start with a space. */
+function foldIcs(line: string): string {
+  const out: string[] = [];
+  let rest = line;
+  let max = 75;
+  while (Buffer.byteLength(rest, 'utf-8') > max) {
+    let cut = Math.min(rest.length, max);
+    while (Buffer.byteLength(rest.slice(0, cut), 'utf-8') > max) cut--;
+    out.push((out.length ? ' ' : '') + rest.slice(0, cut));
+    rest = rest.slice(cut);
+    max = 74;
+  }
+  out.push((out.length ? ' ' : '') + rest);
+  return out.join('\r\n');
 }
 
 export function draftAttachments(
@@ -439,6 +497,10 @@ export class EmailClient {
           cc: formatAddresses(msg.envelope?.cc),
           messageId: msg.envelope?.messageId || undefined,
           inReplyTo: msg.envelope?.inReplyTo || undefined,
+          references: refList(parsed.references),
+          fromList: msg.envelope?.from,
+          toList: msg.envelope?.to,
+          ccList: msg.envelope?.cc,
           textBody: parsed.text || '',
           htmlBody: typeof parsed.html === 'string' ? parsed.html : undefined,
           attachments: (parsed.attachments || []).map((a) => ({
@@ -585,6 +647,25 @@ export class EmailClient {
   }
 
   /**
+   * Recipients of a reply. If the original is your own message (e.g. in Sent), the reply goes to
+   * its recipients; your own address is never added. Addresses are compared exactly, not by substring.
+   */
+  private replyRecipients(original: EmailFull, opts: { uid: number; to?: string; cc?: string; replyAll?: boolean }): { to: string; cc?: string } {
+    const self = this.config.user.trim().toLowerCase();
+    const isMine = (original.fromList || []).some((a) => sameAddress(a, self));
+    const others = (list?: MessageAddressObject[]) => formatAddresses((list || []).filter((a) => !sameAddress(a, self)));
+    const to = opts.to ?? (isMine ? others(original.toList) : formatAddresses(original.fromList) || original.from);
+    let cc = opts.cc;
+    if (cc === undefined && opts.replyAll) {
+      cc = (isMine ? others(original.ccList) : others([...(original.toList || []), ...(original.ccList || [])])) || undefined;
+    }
+    if (!to) {
+      throw new Error(`No recipient: message uid=${opts.uid} is from ${this.config.user} and has no other "To". Pass "to".`);
+    }
+    return { to, cc };
+  }
+
+  /**
    * Creates a DRAFT REPLY in the same thread (In-Reply-To/References + "RE:" + quoted history),
    * saved in the drafts folder. Nothing is sent.
    * If the original message is your own (e.g. it is in Sent), the reply goes to its recipients.
@@ -597,45 +678,11 @@ export class EmailClient {
     if (!original) {
       throw new Error(`Message uid=${opts.uid} not found in folder "${folder}"`);
     }
-    const self = this.config.user.toLowerCase();
-    const isMine = original.from.toLowerCase().includes(self);
-    const notSelf = (list: string) =>
-      list
-        .split(',')
-        .map((s) => s.trim())
-        .filter((s) => s && !s.toLowerCase().includes(self))
-        .join(', ');
-
+    const { to, cc } = this.replyRecipients(original, opts);
     const subj = original.subject || '';
     const subject = /^(re|res|ra):/i.test(subj) ? subj : `RE: ${subj}`;
-
-    let to = opts.to ?? (isMine ? notSelf(original.to) : original.from);
-    let cc = opts.cc;
-    if (cc === undefined && opts.replyAll) {
-      const extra = isMine ? original.cc || '' : [original.to, original.cc].filter(Boolean).join(', ');
-      cc = notSelf(extra) || undefined;
-    }
-    if (!to) to = original.from;
-
-    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const sent = formatSent(original.date);
-    const headerText =
-      `From: ${original.from}\nSent: ${sent}\nTo: ${original.to}` +
-      (original.cc ? `\nCc: ${original.cc}` : '') +
-      `\nSubject: ${subj}`;
-    const quotedText = `${opts.text}\n\n________________________________\n${headerText}\n\n${original.textBody}`;
-
-    let originalHtml = original.htmlBody
-      ? original.htmlBody.replace(/^[\s\S]*?<body[^>]*>/i, '').replace(/<\/body>[\s\S]*$/i, '')
-      : `<pre style="font-family:inherit;white-space:pre-wrap">${esc(original.textBody)}</pre>`;
-    originalHtml = originalHtml.replace(/<img[^>]+src=["']cid:[^"']*["'][^>]*>/gi, '');
-    const ownHtml = standardBody(opts.text, opts.html);
-    const html =
-      `${ownHtml}<br><hr style="border:none;border-top:1px solid #e1e1e1">` +
-      `<div style="font-family:Arial,Helvetica,sans-serif;font-size:13px;color:#1a1a1a">${esc(headerText).replace(/\n/g, '<br>')}</div><br>` +
-      `<div>${originalHtml}</div>`;
-
-    const references = [original.inReplyTo, original.messageId].filter(Boolean).join(' ') || undefined;
+    const { text: quotedText, html } = buildQuotedReply(original, opts.text, opts.html);
+    const references = replyReferences(original);
     const draftsFolder = DRAFTS_FOLDER;
     const mailOptions = inlineSignatureImages({
       from: this.sender(),
@@ -667,26 +714,7 @@ export class EmailClient {
 
     const subject = /^(re|res|ra):/i.test(original.subject || '') ? original.subject : `RE: ${original.subject}`;
 
-    // If the original is your own message (e.g. in Sent), reply to its recipients.
-    // Your own address is never added as a recipient.
-    const self = this.config.user.toLowerCase();
-    const isMine = original.from.toLowerCase().includes(self);
-    const notSelf = (list: string) =>
-      list
-        .split(',')
-        .map((s) => s.trim())
-        .filter((s) => s && !s.toLowerCase().includes(self))
-        .join(', ');
-
-    let to = opts.to ?? (isMine ? notSelf(original.to || '') : original.from);
-    let cc = opts.cc;
-    if (cc === undefined && opts.replyAll) {
-      const extra = isMine ? original.cc || '' : [original.to, original.cc].filter(Boolean).join(', ');
-      cc = notSelf(extra) || undefined;
-    }
-    if (!to) {
-      throw new Error(`No recipient: message uid=${opts.uid} is from ${this.config.user} and has no other "To". Pass "to".`);
-    }
+    const { to, cc } = this.replyRecipients(original, opts);
 
     // History quoted below, Outlook-style; quote:false sends only the new text
     const body = opts.quote === false ? { text: opts.text, html: opts.html } : buildQuotedReply(original, opts.text, opts.html);
@@ -700,7 +728,7 @@ export class EmailClient {
       text: body.text,
       html: body.html,
       inReplyTo: original.messageId,
-      references: [original.inReplyTo, original.messageId].filter(Boolean).join(' ') || undefined,
+      references: replyReferences(original),
     });
     const info = await transporter.sendMail(mailOptions);
     log('info', `replyMessage: replied to uid=${opts.uid} to=${to} cc=${cc ?? ''} messageId=${info.messageId}`);

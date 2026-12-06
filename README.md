@@ -102,7 +102,10 @@ Enabled when `SEND_API_TOKEN` is set. Every call needs `Authorization: Bearer <S
 | `CALDAV_CALENDAR` | | first calendar | Default calendar name |
 | `CALENDAR_TZID` / `CALENDAR_UTC_OFFSET` | | `UTC` / `+00:00` | Calendar time zone (fixed offset; DST zones not supported yet) |
 | `MCP_HTTP_PORT` | for HTTP | — | Port of the HTTP server |
-| `MCP_AUTH_TOKEN` | | — | Token required on `/mcp` (strongly recommended) |
+| `MCP_AUTH_TOKEN` | for HTTP | — | Token required on `/mcp`. The server won't start without it (set `MCP_ALLOW_NO_AUTH=1` only for a local test) |
+| `MCP_CORS_ORIGIN` | | — | Allow browser calls from this one origin (CORS is off by default) |
+| `MCP_MAX_SESSIONS` | | `50` | Open MCP sessions at once; idle ones close after 30 min |
+| `SAVE_DIR` | | `./downloads` | Where `email_get_attachment` may save files (`savePath` can't leave this folder) |
 | `SEND_API_TOKEN` | | — | Turns on the REST API |
 
 ## Safety notes
@@ -110,6 +113,10 @@ Enabled when `SEND_API_TOKEN` is set. Every call needs `Authorization: Bearer <S
 - Ask your agent to **draft, not send**, for anything that goes to customers.
 - Use an app password if your provider supports one.
 - Never commit `.env`; it's in `.gitignore`.
+- When replying, the quoted original HTML is cleaned first: scripts, frames, forms, event handlers and `javascript:` links are removed.
+- Replies keep the full `References` chain, so long threads stay together in every client.
+
+Thanks to Grok (xAI) for the security review behind the 2026-12-06 fixes: constant-time token check, mandatory token, closed CORS, `savePath` confinement, exact address matching and HTML cleanup.
 
 ## License
 

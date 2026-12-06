@@ -41,6 +41,26 @@ if (!Number.isFinite(PORT) || PORT <= 0 || PORT > 65535) {
   process.exit(1);
 }
 
+// /mcp needs MCP_AUTH_TOKEN. Running without one must be asked for explicitly.
+const MCP_TOKEN = process.env.MCP_AUTH_TOKEN || '';
+if (!MCP_TOKEN && process.env.MCP_ALLOW_NO_AUTH !== '1') {
+  process.stderr.write(
+    '[imap-mcp-server-http] ERROR: MCP_AUTH_TOKEN is required (anyone who reaches /mcp can read and send your mail).\n' +
+    '  For a local-only test you can set MCP_ALLOW_NO_AUTH=1 instead.\n',
+  );
+  process.exit(1);
+}
+// CORS is off by default (MCP clients call the server directly); set MCP_CORS_ORIGIN to allow one origin.
+const CORS_ORIGIN = process.env.MCP_CORS_ORIGIN || '';
+const MAX_SESSIONS = parseInt(process.env.MCP_MAX_SESSIONS || '50', 10);
+
+/** Constant-time token comparison. */
+function tokenMatches(supplied: string | null | undefined, required: string): boolean {
+  const a = Buffer.from(supplied ?? '');
+  const b = Buffer.from(required);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 // ---------------------------------------------------------------------------
 // Logging
 // ---------------------------------------------------------------------------
@@ -66,16 +86,17 @@ interface McpSession {
   transport: StreamableHTTPServerTransport;
   server: Server;
   createdAt: number;
+  lastUsed: number;
 }
 
 const sessions = new Map<string, McpSession>();
 
-// Clean up stale sessions every 10 minutes (sessions older than 30 minutes)
+// Clean up idle sessions every 10 minutes (no request for 30 minutes)
 const SESSION_TTL_MS = 30 * 60 * 1000;
 setInterval(() => {
   const now = Date.now();
   for (const [id, session] of sessions) {
-    if (now - session.createdAt > SESSION_TTL_MS) {
+    if (now - session.lastUsed > SESSION_TTL_MS) {
       log(`Cleaning up stale session ${id}`);
       session.transport.close?.();
       session.server.close?.();
@@ -237,7 +258,7 @@ async function main(): Promise<void> {
    * Create a new MCP server + transport pair for a session.
    * All sessions share the same EmailClient.
    */
-  function createMcpSession(): McpSession {
+  function createMcpSession(onInit: (sessionId: string) => void): McpSession {
     const server = new Server(
       { name: 'imap-mcp-server', version: '1.0.0' },
       { capabilities: { tools: {} } },
@@ -246,18 +267,24 @@ async function main(): Promise<void> {
 
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
+      // Called by the SDK once initialize succeeds; this is where the session is stored.
+      // (Reading the mcp-session-id response header afterwards doesn't work on SDK 1.2x+.)
+      onsessioninitialized: onInit,
     });
 
-    return { transport, server, createdAt: Date.now() };
+    return { transport, server, createdAt: Date.now(), lastUsed: Date.now() };
   }
 
   // --- HTTP server ---
   const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
     // CORS headers for Cowork / tunnel
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, mcp-session-id');
-    res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id');
+    if (CORS_ORIGIN) {
+      res.setHeader('Access-Control-Allow-Origin', CORS_ORIGIN);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, mcp-session-id, mcp-protocol-version');
+      res.setHeader('Access-Control-Expose-Headers', 'mcp-session-id');
+    }
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -286,10 +313,8 @@ async function main(): Promise<void> {
     }
 
     if (url.pathname !== '/health') {
-      const requiredToken = process.env.MCP_AUTH_TOKEN;
-      if (requiredToken) {
-        const suppliedToken = url.searchParams.get('token');
-        if (suppliedToken !== requiredToken) {
+      if (MCP_TOKEN) {
+        if (!tokenMatches(url.searchParams.get('token'), MCP_TOKEN)) {
           log(`Rejected ${req.method} ${url.pathname} - missing or invalid token`);
           res.writeHead(401, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Unauthorized' }));
@@ -315,6 +340,7 @@ async function main(): Promise<void> {
       // Route to existing session
       if (existingSessionId && sessions.has(existingSessionId)) {
         const session = sessions.get(existingSessionId)!;
+        session.lastUsed = Date.now();
         log(`${req.method} /mcp [session=${existingSessionId}]`);
         try {
           await session.transport.handleRequest(req, res);
@@ -331,27 +357,35 @@ async function main(): Promise<void> {
       // New session (no session ID, or unknown session ID)
       if (!existingSessionId) {
         log(`${req.method} /mcp [new session]`);
-        const session = createMcpSession();
+        if (sessions.size >= MAX_SESSIONS) {
+          log(`Refused new session: ${sessions.size} open (MCP_MAX_SESSIONS=${MAX_SESSIONS})`);
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message: 'Too many open sessions, try again later.' }, id: null }));
+          return;
+        }
+        let stored = false;
+        const session: McpSession = createMcpSession((newSessionId) => {
+          stored = true;
+          sessions.set(newSessionId, session);
+          log(`New session created: ${newSessionId} (total: ${sessions.size})`);
+        });
 
         // Connect server to transport - must happen before handleRequest
         await session.server.connect(session.transport);
 
-        // The transport will generate a session ID and set it in the response header.
-        // We need to capture it after handleRequest.
         try {
           await session.transport.handleRequest(req, res);
-
-          // Extract the session ID from the response headers
-          const newSessionId = res.getHeader('mcp-session-id') as string | undefined;
-          if (newSessionId) {
-            sessions.set(newSessionId, session);
-            log(`New session created: ${newSessionId} (total: ${sessions.size})`);
-          }
         } catch (error) {
           logError(`${req.method} /mcp [new session] FAILED`, error);
           if (!res.headersSent) {
             res.writeHead(500, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Internal server error' }));
+          }
+        } finally {
+          // A request that didn't open a session (not an initialize, or a failed one) leaves nothing behind.
+          if (!stored) {
+            try { await session.transport.close(); } catch { /* ignore */ }
+            try { await session.server.close(); } catch { /* ignore */ }
           }
         }
         return;

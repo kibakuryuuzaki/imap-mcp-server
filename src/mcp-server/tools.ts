@@ -1,6 +1,15 @@
 import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, relative, resolve } from 'node:path';
+
+// savePath is always resolved inside SAVE_DIR (default ./downloads); paths that escape it are refused.
+const SAVE_DIR = resolve(process.env.SAVE_DIR || 'downloads');
+function safeSavePath(p: string): string {
+  const target = resolve(SAVE_DIR, p);
+  const rel = relative(SAVE_DIR, target);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) throw new Error(`savePath must stay inside SAVE_DIR (${SAVE_DIR})`);
+  return target;
+}
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
@@ -134,7 +143,7 @@ export function registerTools(server: Server, client: EmailClient): void {
         name: 'email_get_attachment',
         description:
           'Download one attachment from an email message (by uid/folder from email_search_messages, and exact filename from email_get_message\'s attachment list). ' +
-          'Supports images, text/XML (up to 500 KB), and PDFs/binaries: pass `savePath` to save directly to disk (up to 25 MB, ideal on local PC) or omit it to get an MCP binary resource / base64 (`returnBase64: true`) up to 5 MB.',
+          'Supports images, text/XML (up to 500 KB), and PDFs/binaries: pass `savePath` (relative to SAVE_DIR on the server) to save directly to disk (up to 25 MB, ideal on local PC) or omit it to get an MCP binary resource / base64 (`returnBase64: true`) up to 5 MB.',
         inputSchema: {
           type: 'object' as const,
           properties: {
@@ -152,7 +161,7 @@ export function registerTools(server: Server, client: EmailClient): void {
             },
             savePath: {
               type: 'string',
-              description: 'Optional local file path to save the attachment directly to disk (up to 25 MB).',
+              description: 'Optional path, relative to SAVE_DIR on the server, to save the attachment directly to disk (up to 25 MB).',
             },
             returnBase64: {
               type: 'boolean',
@@ -502,7 +511,7 @@ export function registerTools(server: Server, client: EmailClient): void {
                 isError: true,
               };
             }
-            const target = resolve(parsed.savePath);
+            const target = safeSavePath(parsed.savePath);
             await mkdir(dirname(target), { recursive: true });
             await writeFile(target, attachment.content);
             return {
